@@ -623,17 +623,21 @@ export async function createServer() {
       auth: false,
       payload: {
         output: 'stream',
-        parse: false
+        parse: false,
+        maxBytes: 1024 * 1024 * 1024 * 10,
+        timeout: false
       }
     },
     handler: async (req, h) => {
-      if (!env.ANALYTICS_DATABASE_URL) {
-        // kill client upload immediately
-        if (!req.raw.req.destroyed) {
-          req.raw.req.destroy()
-        }
+      const shouldReindex = Boolean(env.ANALYTICS_DATABASE_URL)
 
-        logger.warn(
+      // eslint-disable-next-line no-console
+      console.log('Reindex requested...', { shouldReindex })
+
+      if (!shouldReindex) {
+        req.raw.req.resume()
+        // eslint-disable-next-line no-console
+        console.log(
           'Skipping reindex, no ANALYTICS_DATABASE_URL environment variable set.'
         )
         return h.response().code(200)
@@ -645,17 +649,25 @@ export async function createServer() {
       const client = getClient()
 
       try {
+        // eslint-disable-next-line no-console
+        console.log('Starting reindex of all events into analytics...')
+
         await client.transaction().execute(async (trx) => {
           for await (const { value } of stream) {
             queue.push(value)
 
             if (queue.length >= BATCH_SIZE) {
               const batch = queue.splice(0, queue.length)
+
+              // eslint-disable-next-line no-console
+              console.log(`Importing batch of ${batch.length} events...`)
               await importEvents(batch, trx)
             }
           }
 
           if (queue.length > 0) {
+            // eslint-disable-next-line no-console
+            console.log(`Importing final batch of ${queue.length} events...`)
             await importEvents(queue, trx)
           }
 
@@ -663,17 +675,24 @@ export async function createServer() {
           const url = new URL('events', GATEWAY_URL).toString()
           const client = createClient(url, req.headers.authorization)
           const locations = await client.locations.list.query()
+
+          // eslint-disable-next-line no-console
+          console.log('Importing locations...')
           await importLocations(locations)
         })
 
-        logger.info('Reindexed all events into analytics.')
+        // eslint-disable-next-line no-console
+        console.log(
+          'Reindexed all events & locations into analytics successfully.'
+        )
 
         return h.response().code(200)
       } catch (e) {
+        // eslint-disable-next-line no-console
+        console.error(e)
+
         // stop consuming the stream if something failed on import
         if (!stream.destroyed) stream.destroy(e)
-
-        logger.error(e)
 
         return h.response({ error: 'Unexpected error' }).code(500)
       }
@@ -766,6 +785,26 @@ export async function createServer() {
   server.ext({
     type: 'onRequest',
     method(request: Hapi.Request & { sentryScope?: any }, h) {
+      console.log('>>> onRequest:', {
+        method: request.method,
+        path: request.path,
+        rawUrl: request.raw.req.url,
+        headers: request.raw.req.headers
+      })
+
+      // log low-level socket events
+      request.raw.req.on('aborted', () => {
+        console.log(
+          `>>> Request aborted by client: ${request.method} ${request.path}`
+        )
+      })
+
+      request.raw.req.on('close', () => {
+        console.log(
+          `>>> Request socket closed early: ${request.method} ${request.path}`
+        )
+      })
+
       request.sentryScope?.setExtra('payload', request.payload)
       return h.continue
     }
